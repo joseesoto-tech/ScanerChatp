@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0072BC">
+  <title>CIGA | Escáner en vivo</title>
+  <style>
+    :root{font-family:Arial,Helvetica,sans-serif;color:#17212B;background:#F3F6F9}
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;background:#F3F6F9}
+    header{background:#0072BC;color:#fff;padding:15px 18px;font-size:18px;font-weight:800}
+    main{width:min(680px,100%);margin:0 auto;padding:16px}
+    .card{background:#fff;border:1px solid #D0DCE8;border-radius:12px;padding:16px;margin-bottom:14px;box-shadow:0 3px 12px rgba(0,50,90,.05)}
+    h1{font-size:20px;margin:0 0 8px}
+    p{font-size:14px;line-height:1.45;color:#475467;margin:6px 0 12px}
+    .status{padding:12px;border-radius:8px;background:#EAF4FB;color:#164A70;font-size:14px;line-height:1.4;white-space:pre-wrap}
+    .status.ok{background:#EAF7EF;color:#17663A}
+    .status.error{background:#FDEDEC;color:#9E2B25}
+    button{width:100%;border:0;border-radius:8px;padding:15px 16px;background:#0072BC;color:#fff;font-size:16px;font-weight:800;margin-top:10px;cursor:pointer}
+    button.secondary{background:#EAF4FB;color:#005A96}
+    button:disabled{opacity:.55;cursor:not-allowed}
+    #reader{width:100%;min-height:230px;margin-top:12px;border-radius:9px;overflow:hidden;background:#101820}
+    #reader video{width:100%!important;max-height:55vh;object-fit:cover}
+    .code{font-size:24px;font-weight:800;letter-spacing:1px;overflow-wrap:anywhere;color:#17212B}
+    .small{font-size:12px;color:#667085}
+    .hidden{display:none!important}
+    .pill{display:inline-block;padding:5px 9px;border-radius:999px;background:#EEF2F6;font-size:12px;font-weight:700;color:#475467}
+  </style>
+</head>
+<body>
+  <header>CIGA · Escáner de códigos en vivo</header>
+  <main>
+    <section class="card">
+      <h1>Lectura automática</h1>
+      <p>Apunta la cámara trasera al código de barras. No necesitas tomar fotografías: cuando el lector reconozca un código válido, apagará la cámara inmediatamente y enviará la lectura a la página puente de CIGA.</p>
+      <div id="status" class="status">Esperando que inicies la cámara.</div>
+      <div id="reader"></div>
+      <button id="startButton" type="button">Iniciar cámara trasera</button>
+      <button id="retryButton" class="secondary hidden" type="button">Volver a escanear</button>
+    </section>
+
+    <section id="resultCard" class="card hidden">
+      <div class="pill">Código leído</div>
+      <p id="readCode" class="code"></p>
+      <p id="saveStatus">Enviando a CIGA…</p>
+    </section>
+    <p class="small">Si no se abre la cámara, revisa que esta página esté abierta por HTTPS y que Chrome tenga permiso para usarla.</p>
+  </main>
+
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <script>
+    (function () {
+      'use strict';
+      const $ = id => document.getElementById(id);
+      const params = new URLSearchParams(location.search);
+      const bridgeOrigin = params.get('origen');
+      let scanner = null;
+      let cameraRunning = false;
+      let captureLocked = false;
+      let lastPayload = null;
+
+      const supportedFormats = window.Html5QrcodeSupportedFormats ? [
+        Html5QrcodeSupportedFormats.CODE_128,
+        Html5QrcodeSupportedFormats.EAN_13,
+        Html5QrcodeSupportedFormats.EAN_8,
+        Html5QrcodeSupportedFormats.UPC_A,
+        Html5QrcodeSupportedFormats.UPC_E,
+        Html5QrcodeSupportedFormats.CODE_39,
+        Html5QrcodeSupportedFormats.CODE_93,
+        Html5QrcodeSupportedFormats.ITF,
+        Html5QrcodeSupportedFormats.CODABAR
+      ] : undefined;
+
+      function setStatus(message, type) {
+        const el = $('status');
+        el.textContent = message;
+        el.className = 'status' + (type ? ' ' + type : '');
+      }
+
+      function identifyDevice() {
+        const ua = navigator.userAgent || '';
+        const os = /Android/i.test(ua) ? 'Android' : (/iPhone|iPad|iPod/i.test(ua) ? 'iOS' : (/Windows/i.test(ua) ? 'Windows' : (/Mac/i.test(ua) ? 'macOS' : 'Otro')));
+        const browser = /Edg\//.test(ua) ? 'Edge' : (/Chrome\//.test(ua) ? 'Chrome' : (/Safari\//.test(ua) ? 'Safari' : 'Navegador'));
+        return os + ' · ' + browser;
+      }
+
+      async function stopCameraAndClear() {
+        if (scanner && cameraRunning) {
+          try { await scanner.stop(); } catch (error) { console.warn('stop():', error); }
+          cameraRunning = false;
+        }
+        if (scanner) {
+          try { scanner.clear(); } catch (error) { console.warn('clear():', error); }
+        }
+        $('reader').innerHTML = '';
+      }
+
+      function sendCaptureToBridge(payload) {
+        if (!bridgeOrigin || !/^https:\/\//i.test(bridgeOrigin)) {
+          setStatus('No se detectó una página puente segura. Abre el escáner desde el botón de la aplicación CIGA Puente.', 'error');
+          $('retryButton').classList.remove('hidden');
+          return;
+        }
+        if (!window.opener || window.opener.closed) {
+          setStatus('No se encontró la ventana CIGA que abrió este lector. Cierra esta pestaña y vuelve a abrir el escáner desde CIGA Puente.', 'error');
+          $('retryButton').classList.remove('hidden');
+          return;
+        }
+        lastPayload = payload;
+        window.opener.postMessage({ tipo: 'CIGA_CAPTURA', captura: payload }, bridgeOrigin);
+        setStatus('Código leído. La cámara está apagada. Esperando confirmación del guardado…');
+      }
+
+      async function onCodeDetected(decodedText) {
+        if (captureLocked) return;
+        captureLocked = true;
+        const code = String(decodedText || '').trim();
+        if (!code) { captureLocked = false; return; }
+
+        $('resultCard').classList.remove('hidden');
+        $('readCode').textContent = code;
+        $('saveStatus').textContent = 'Apagando cámara y enviando lectura…';
+        $('startButton').disabled = true;
+        $('retryButton').classList.add('hidden');
+        setStatus('Código reconocido. Deteniendo la cámara…', 'ok');
+
+        // La cámara se detiene ANTES de enviar los datos al servidor.
+        await stopCameraAndClear();
+        const payload = {
+          codigo: code,
+          fechaCelular: new Date().toISOString(),
+          dispositivo: identifyDevice(),
+          userAgent: String(navigator.userAgent || '').slice(0, 350),
+          usuarioPrueba: 'CAMARA_MOVIL'
+        };
+        sendCaptureToBridge(payload);
+      }
+
+      async function startCamera() {
+        if (cameraRunning) return;
+        if (!window.Html5Qrcode) {
+          setStatus('No se pudo cargar la librería de lectura. Comprueba la conexión a internet y que unpkg.com no esté bloqueado.', 'error');
+          return;
+        }
+        if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          setStatus('Este navegador no ofrece acceso seguro a la cámara. Abre la página mediante HTTPS en Chrome.', 'error');
+          return;
+        }
+        captureLocked = false;
+        $('resultCard').classList.add('hidden');
+        $('startButton').disabled = true;
+        $('retryButton').classList.add('hidden');
+        setStatus('Solicitando cámara trasera…');
+        try {
+          if (scanner) {
+            try { scanner.clear(); } catch (e) {}
+          }
+          $('reader').innerHTML = '';
+          scanner = new Html5Qrcode('reader', {
+            verbose: false,
+            formatsToSupport: supportedFormats,
+            experimentalFeatures: { useBarCodeDetectorIfSupported: true }
+          });
+          const config = {
+            fps: 15,
+            aspectRatio: 1.777,
+            qrbox: function (viewWidth, viewHeight) {
+              const width = Math.max(220, Math.floor(Math.min(viewWidth * 0.92, 480)));
+              const height = Math.max(90, Math.min(170, Math.floor(viewHeight * 0.34)));
+              return { width: Math.min(width, viewWidth), height: Math.min(height, viewHeight) };
+            },
+            disableFlip: true
+          };
+          await scanner.start(
+            { facingMode: 'environment' },
+            config,
+            function (decodedText) { onCodeDetected(decodedText); },
+            function () { /* Ignorar lecturas parciales mientras la cámara enfoca. */ }
+          );
+          cameraRunning = true;
+          setStatus('Cámara activa. Centra el código de barras en el recuadro. La lectura será automática.', 'ok');
+        } catch (error) {
+          console.error('No se pudo iniciar la cámara:', error);
+          cameraRunning = false;
+          $('reader').innerHTML = '';
+          $('startButton').disabled = false;
+          $('retryButton').classList.remove('hidden');
+          setStatus('No se pudo abrir la cámara: ' + (error && error.name ? error.name + ': ' : '') + (error && error.message ? error.message : String(error)), 'error');
+        }
+      }
+
+      window.addEventListener('message', function (event) {
+        if (!bridgeOrigin || event.origin !== bridgeOrigin || event.source !== window.opener) return;
+        const data = event.data || {};
+        if (data.tipo !== 'CIGA_GUARDADO') return;
+        if (data.ok) {
+          $('saveStatus').textContent = 'Guardado en Google Sheets. Fila ' + data.fila + ' · ' + data.idCaptura;
+          setStatus('Lectura guardada correctamente. Cerrando el lector…', 'ok');
+          setTimeout(function () { window.close(); }, 700);
+        } else {
+          $('saveStatus').textContent = 'No se pudo guardar: ' + (data.error || 'Error desconocido');
+          setStatus('La cámara está apagada, pero el servidor no confirmó el guardado. Puedes volver a escanear.', 'error');
+          $('startButton').disabled = false;
+          $('retryButton').classList.remove('hidden');
+        }
+      });
+
+      $('startButton').addEventListener('click', startCamera);
+      $('retryButton').addEventListener('click', startCamera);
+      window.addEventListener('beforeunload', function () { if (scanner && cameraRunning) scanner.stop().catch(function () {}); });
+
+      if (!bridgeOrigin) {
+        setStatus('Abre esta página desde CIGA Puente. Así podremos devolver el código y guardarlo en la hoja Capturas.', 'error');
+        $('startButton').disabled = true;
+      }
+    })();
+  </script>
+</body>
+</html>
